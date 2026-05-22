@@ -1,0 +1,26 @@
+{
+  "version": "1.0.0",
+  "data_release": "2025-05-21",
+  "notas": "Versão inicial do Cofre.",
+  "arquivos": [
+    "menu_principal.py",
+    "theme.py",
+    "database.py",
+    "lojas.py",
+    "brinks_painel.py",
+    "brinks_depositos.py",
+    "brinks_creditos.py",
+    "prossegur_painel.py",
+    "prossegur_depositos.py",
+    "prossegur_creditos.py",
+    "Conciliacao_Cartao.py",
+    "Conciliacao_PixMaquineta.py",
+    "memorando_service.py",
+    "supabase_config.py",
+    "pixqrs.py",
+    "codigos_cofres.json"
+  ],
+  "entrypoint": "menu_principal.py",
+  "exe_name": "Cofre",
+  "icone": "cofre.ico"
+}

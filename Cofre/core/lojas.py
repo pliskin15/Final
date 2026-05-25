@@ -15,43 +15,26 @@ import json
 import os
 
 from core import ui_theme as theme
-from core.supabase_config import supabase
 
-# ── Persistência local (apenas conciliações) ──────────────────────────────── #
+# ── Persistência local ─────────────────────────────────────────────────────── #
 _DATA_FILE = os.path.join(os.path.dirname(__file__), "lojas_data.json")
 
 
 def _load_data() -> dict:
-    """Carrega dados salvos em disco (apenas conciliações)."""
+    """Carrega dados salvos em disco."""
     if os.path.exists(_DATA_FILE):
         try:
             with open(_DATA_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             pass
-    return {"conciliacoes": {}}
+    return {"lojas": [], "conciliacoes": {}}
 
 
 def _save_data(data: dict):
-    """Persiste dados em disco (apenas conciliações)."""
+    """Persiste dados em disco."""
     with open(_DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-# ── Supabase: busca lojas ──────────────────────────────────────────────────── #
-def _fetch_lojas_supabase() -> list:
-    """
-    Retorna lista de dicts com as chaves: loja, cnpj, regional.
-    Ex: [{"loja": "Loja Centro", "cnpj": "00.000.000/0001-00", "regional": "AM"}, ...]
-    Retorna [] em caso de erro.
-    """
-    try:
-        resp = supabase.table("lojas").select("loja, cnpj, regional").execute()
-        return resp.data or []
-    except Exception as e:
-        messagebox.showerror("Erro Supabase",
-                             f"Não foi possível carregar as lojas:\n{e}")
-        return []
 
 
 # ── Utilitários pandas ─────────────────────────────────────────────────────── #
@@ -201,15 +184,13 @@ class LojasFrame(tk.Frame):
 
     def __init__(self, master):
         super().__init__(master, bg=theme.BG_APP)
-        self._data        = _load_data()        # {"conciliacoes": {...}}
-        self._lojas_db    = []                  # lista de dicts {loja, cnpj, regional}
+        self._data        = _load_data()        # {"lojas": [...], "conciliacoes": {...}}
         self._loja_atual  = None                # nome da loja selecionada
         self._df_vendas   = None
         self._df_contab   = None
         self._concil_rows = []                  # linhas exibidas na tabela
 
         self._build_ui()
-        self._carregar_lojas_db()               # carrega do Supabase após UI pronta
 
     # ══════════════════════════════════════════════════════════════════════════ #
     #   LAYOUT PRINCIPAL
@@ -257,43 +238,25 @@ class LojasFrame(tk.Frame):
         bar = tk.Frame(self, bg=theme.BG_APP, padx=24, pady=14)
         bar.pack(fill="x")
 
-        # Filtro: Regional
-        tk.Label(bar, text="Regional:",
+        tk.Label(bar, text="Escolha a loja:",
                  bg=theme.BG_APP, fg=theme.FG_TEXT,
                  font=("Segoe UI Semibold", 11)).pack(side="left")
 
-        self._regional_var = tk.StringVar(value="Todas")
-        self._combo_regional = ttk.Combobox(bar, textvariable=self._regional_var,
-                                            state="readonly", width=14,
-                                            font=("Segoe UI", 11))
-        self._combo_regional.pack(side="left", padx=(8, 0))
-        self._combo_regional.bind("<<ComboboxSelected>>", self._on_regional_selected)
-
-        # Seletor: Loja
-        tk.Label(bar, text="Loja:",
-                 bg=theme.BG_APP, fg=theme.FG_TEXT,
-                 font=("Segoe UI Semibold", 11)).pack(side="left", padx=(16, 0))
-
         self._loja_var = tk.StringVar()
         self._combo = ttk.Combobox(bar, textvariable=self._loja_var,
-                                   state="readonly", width=30,
+                                   state="readonly", width=28,
                                    font=("Segoe UI", 11))
-        self._combo.pack(side="left", padx=(8, 0))
+        self._combo.pack(side="left", padx=(10, 0))
         self._combo.bind("<<ComboboxSelected>>", self._on_loja_selected)
+        self._refresh_combo()
 
-        # Label CNPJ (aparece ao selecionar loja)
-        self._cnpj_var = tk.StringVar(value="")
-        tk.Label(bar, textvariable=self._cnpj_var,
-                 bg=theme.BG_APP, fg=theme.FG_MUTED,
-                 font=("Segoe UI", 9)).pack(side="left", padx=(10, 0))
-
-        # Botão recarregar do banco
-        tk.Button(bar, text="🔄",
+        # Botão: adicionar loja
+        tk.Button(bar, text="＋  Nova Loja",
                   bg="#14324a", fg=theme.FG_TEXT,
                   activebackground="#1a4061", activeforeground="white",
-                  font=("Segoe UI", 11), relief="flat", bd=0,
-                  cursor="hand2", padx=8, pady=5,
-                  command=self._carregar_lojas_db).pack(side="left", padx=(10, 0))
+                  font=("Segoe UI", 10), relief="flat", bd=0,
+                  cursor="hand2", padx=12, pady=5,
+                  command=self._add_loja).pack(side="left", padx=(12, 0))
 
         # Botão: importar bases
         self._btn_import = tk.Button(bar, text="📂  Importar Bases",
@@ -304,6 +267,14 @@ class LojasFrame(tk.Frame):
                   state="disabled",
                   command=self._importar_bases)
         self._btn_import.pack(side="left", padx=(8, 0))
+
+        # Botão: remover loja
+        tk.Button(bar, text="🗑",
+                  bg="#14324a", fg=theme.ACCENT_RED,
+                  activebackground="#1a4061", activeforeground=theme.ACCENT_RED,
+                  font=("Segoe UI", 11), relief="flat", bd=0,
+                  cursor="hand2", padx=8, pady=5,
+                  command=self._remove_loja).pack(side="left", padx=(6, 0))
 
     # ── Tabela de conciliação ── #
     def _build_concil_table(self):
@@ -410,48 +381,12 @@ class LojasFrame(tk.Frame):
     #   LÓGICA
     # ══════════════════════════════════════════════════════════════════════════ #
 
-    # ── Carregamento do Supabase ── #
-    def _carregar_lojas_db(self):
-        """Busca lojas no Supabase e atualiza combos."""
-        self._status_var.set("Carregando lojas do banco de dados...")
-        self.update_idletasks()
-        self._lojas_db = _fetch_lojas_supabase()
-
-        # Monta lista de regionais únicas (ordenadas)
-        regionais = sorted({r["regional"] for r in self._lojas_db if r.get("regional")})
-        self._combo_regional["values"] = ["Todas"] + regionais
-        self._regional_var.set("Todas")
-
-        self._refresh_combo()
-        n = len(self._lojas_db)
-        self._status_var.set(f"{n} loja(s) carregada(s) do banco. Selecione uma loja para começar.")
-        self._refresh_cards()
-
     # ── Combo de lojas ── #
     def _refresh_combo(self):
-        """Filtra lojas pela regional selecionada e atualiza o combobox de lojas."""
-        regional = self._regional_var.get() if hasattr(self, "_regional_var") else "Todas"
-        if regional == "Todas":
-            lojas_filtradas = self._lojas_db
-        else:
-            lojas_filtradas = [l for l in self._lojas_db if l.get("regional") == regional]
-
-        nomes = [l["loja"] for l in lojas_filtradas]
-        self._combo["values"] = nomes if nomes else [""]
-        # Limpa seleção se a loja atual sumiu do filtro
-        if self._loja_var.get() not in nomes:
+        lojas = self._data.get("lojas", [])
+        self._combo["values"] = lojas if lojas else [""]
+        if lojas and self._loja_var.get() not in lojas:
             self._loja_var.set("")
-            self._cnpj_var.set("")
-
-    def _on_regional_selected(self, _event=None):
-        """Ao trocar regional, refiltra o combo de lojas."""
-        self._loja_var.set("")
-        self._cnpj_var.set("")
-        self._loja_atual = None
-        self._loja_label.config(text="")
-        self._btn_import.config(state="disabled")
-        self._tree_placeholder()
-        self._refresh_combo()
 
     def _on_loja_selected(self, _event=None):
         nome = self._loja_var.get()
@@ -460,12 +395,6 @@ class LojasFrame(tk.Frame):
         self._loja_atual = nome
         self._loja_label.config(text=f"›  {nome}")
         self._btn_import.config(state="normal")
-
-        # Exibe CNPJ da loja selecionada
-        loja_info = next((l for l in self._lojas_db if l["loja"] == nome), {})
-        cnpj = loja_info.get("cnpj", "")
-        self._cnpj_var.set(f"CNPJ: {cnpj}" if cnpj else "")
-
         # Carrega conciliação existente se houver
         rows = self._data.get("conciliacoes", {}).get(nome, [])
         self._concil_rows = rows
@@ -473,6 +402,43 @@ class LojasFrame(tk.Frame):
         self._status_var.set(
             f"Loja: {nome}  |  "
             f"{len(rows)} registro(s) de conciliação carregado(s).")
+
+    def _add_loja(self):
+        dlg = _InputDialog(self, "Nova Loja", "Nome da loja:")
+        self.wait_window(dlg)
+        nome = dlg.result.strip() if dlg.result else ""
+        if not nome:
+            return
+        if nome in self._data["lojas"]:
+            messagebox.showwarning("Atenção", f"A loja '{nome}' já existe.", parent=self)
+            return
+        self._data["lojas"].append(nome)
+        _save_data(self._data)
+        self._refresh_combo()
+        self._combo.set(nome)
+        self._on_loja_selected()
+        self._refresh_cards()
+        self._status_var.set(f"Loja '{nome}' adicionada.")
+
+    def _remove_loja(self):
+        nome = self._loja_var.get()
+        if not nome:
+            messagebox.showinfo("Atenção", "Nenhuma loja selecionada.", parent=self)
+            return
+        if not messagebox.askyesno("Remover", f"Remover a loja '{nome}' e todos os seus dados?",
+                                   parent=self):
+            return
+        self._data["lojas"] = [l for l in self._data["lojas"] if l != nome]
+        self._data.get("conciliacoes", {}).pop(nome, None)
+        _save_data(self._data)
+        self._loja_atual  = None
+        self._loja_label.config(text="")
+        self._btn_import.config(state="disabled")
+        self._loja_var.set("")
+        self._refresh_combo()
+        self._tree_placeholder()
+        self._refresh_cards()
+        self._status_var.set(f"Loja '{nome}' removida.")
 
     # ── Importação ── #
     def _importar_bases(self):
@@ -603,7 +569,7 @@ class LojasFrame(tk.Frame):
         mes_filtro = self._filter_mes.get()
         ano_filtro = self._filter_ano.get()
         concils    = self._data.get("conciliacoes", {})
-        lojas      = [l["loja"] for l in self._lojas_db]
+        lojas      = self._data.get("lojas", [])
 
         if not lojas:
             tk.Label(self._cards_inner, text="Nenhuma loja cadastrada.",

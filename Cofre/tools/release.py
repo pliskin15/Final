@@ -1,21 +1,22 @@
 """
-release.py
-──────────
-Script de release completo. Faz tudo de uma vez:
+tools/release.py
+────────────────
+Script de release do Cofre. Executa na raiz do projeto:
 
-  1. Compila Cofre.exe com PyInstaller
-  2. Copia os arquivos .py e .env para a pasta release/
-  3. Gera o version.json
-  4. Faz commit + push para o GitHub (branch updates)
+    python tools/release.py [--skip-build] [--skip-push]
+
+Passos:
+  1. Compila Cofre.exe com PyInstaller          (--skip-build pula)
+  2. Copia arquivos para updates/latest/
+  3. Gera version.json com SHA-256 de cada arquivo
+  4. Commit + push na branch 'updates'          (--skip-push pula)
 
 Pré-requisitos:
   pip install pyinstaller
-  git instalado e configurado
-
-Uso:
-  python release.py
+  git configurado com acesso ao repositório
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -24,44 +25,43 @@ import subprocess
 import sys
 from pathlib import Path
 
-# ── Configurações — EDITE AQUI ───────────────────────────────────────────── #
+# ── Configurações ────────────────────────────────────────────────────────── #
 
-BASE_URL    = "https://raw.githubusercontent.com/pliskin15/Cofre/updates/updates/latest"
-REPO_DIR    = Path(".")           # raiz do seu repositório local
+REPO_DIR    = Path(__file__).resolve().parent.parent   # raiz do projeto
 RELEASE_DIR = REPO_DIR / "updates" / "latest"
-MAIN_PY  = REPO_DIR / "menu_principal.py"  # entry point do Cofre
+MAIN_PY     = REPO_DIR / "menu_principal.py"
 EXE_NAME    = "Cofre"
 
-# Arquivos .py / outros que devem ser distribuídos junto com o .exe
+BASE_URL = (
+    "https://raw.githubusercontent.com/pliskin15/Cofre/updates/updates/latest"
+)
+
+# Arquivos distribuídos junto com o .exe (subpastas preservadas)
 EXTRAS = [
-    # raiz
     "menu_principal.py",
-    "codigos_cofres.json",       # mapa serial → loja
-    # core/
+    "codigos_cofres.json",
     "core/__init__.py",
     "core/theme.py",
-    "core/ui_theme.py",          # shim — remover quando não mais necessário
+    "core/ui_theme.py",
     "core/database.py",
     "core/supabase_config.py",
     "core/memorando_service.py",
     "core/lojas.py",
-    # brinks/
     "brinks/__init__.py",
     "brinks/painel.py",
     "brinks/creditos.py",
     "brinks/depositos.py",
-    # prossegur/
     "prossegur/__init__.py",
     "prossegur/painel.py",
     "prossegur/creditos.py",
     "prossegur/depositos.py",
-    # conciliacao/
     "conciliacao/__init__.py",
     "conciliacao/cartao.py",
     "conciliacao/pix_maquineta.py",
     "conciliacao/pix_qrcode.py",
 ]
 
+# Nunca entram no manifesto (launcher não os sobrescreve)
 EXCLUIR_DO_MANIFEST = {"launcher.exe", "version.json"}
 
 # ── Helpers ───────────────────────────────────────────────────────────────── #
@@ -74,17 +74,22 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def run(cmd: list, **kwargs):
+def run(cmd: list[str | Path], **kwargs) -> subprocess.CompletedProcess:
     print(f"  $ {' '.join(str(c) for c in cmd)}")
     result = subprocess.run(cmd, **kwargs)
     if result.returncode != 0:
-        print(f"[ERRO] Comando falhou com código {result.returncode}")
+        print(f"[ERRO] Comando falhou (código {result.returncode})")
         sys.exit(result.returncode)
+    return result
 
 
-# ── Etapas ────────────────────────────────────────────────────────────────── #
+def _git(*args, cwd=None) -> subprocess.CompletedProcess:
+    return run(["git", *args], cwd=cwd or REPO_DIR)
 
-def passo1_compilar():
+
+# ── Passos ────────────────────────────────────────────────────────────────── #
+
+def passo1_compilar() -> Path:
     print("\n[1/4] Compilando Cofre.exe com PyInstaller...")
     run([
         sys.executable, "-m", "PyInstaller",
@@ -92,25 +97,24 @@ def passo1_compilar():
         "--noconsole",
         f"--name={EXE_NAME}",
         str(MAIN_PY),
-    ])
-    exe_gerado = REPO_DIR / "dist" / f"{EXE_NAME}.exe"
-    if not exe_gerado.exists():
-        print(f"[ERRO] {exe_gerado} não foi gerado.")
+    ], cwd=REPO_DIR)
+
+    exe = REPO_DIR / "dist" / f"{EXE_NAME}.exe"
+    if not exe.exists():
+        print(f"[ERRO] {exe} não foi gerado.")
         sys.exit(1)
-    print(f"  ✔  {exe_gerado} gerado.")
-    return exe_gerado
+    print(f"  ✔  {exe.name} gerado.")
+    return exe
 
 
-def passo2_copiar(exe_gerado: Path):
-    print(f"\n[2/4] Copiando arquivos para {RELEASE_DIR}...")
+def passo2_copiar(exe: Path) -> None:
+    print(f"\n[2/4] Copiando arquivos para {RELEASE_DIR.relative_to(REPO_DIR)}...")
     RELEASE_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Copia o .exe
     dst_exe = RELEASE_DIR / f"{EXE_NAME}.exe"
-    shutil.copy2(exe_gerado, dst_exe)
-    print(f"  ✔  {dst_exe.name}")
+    shutil.copy2(exe, dst_exe)
+    print(f"  ✔  {EXE_NAME}.exe")
 
-    # Copia os extras (preservando subpastas)
     for nome in EXTRAS:
         src = REPO_DIR / nome
         dst = RELEASE_DIR / nome
@@ -122,9 +126,10 @@ def passo2_copiar(exe_gerado: Path):
             print(f"  ⚠  {nome} não encontrado — ignorado.")
 
 
-def passo3_manifest():
+def passo3_manifest() -> None:
     print("\n[3/4] Gerando version.json...")
-    arquivos = {}
+    arquivos: dict[str, dict] = {}
+
     for p in sorted(RELEASE_DIR.rglob("*")):
         if not p.is_file():
             continue
@@ -137,52 +142,87 @@ def passo3_manifest():
     out = RELEASE_DIR / "version.json"
     out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print(f"  ✔  {len(arquivos)} arquivo(s) no manifesto.")
+    total_kb = sum(m["size"] for m in arquivos.values()) / 1024
+    print(f"  ✔  {len(arquivos)} arquivo(s)  —  {total_kb:.0f} KB total")
     for nome, meta in arquivos.items():
-        print(f"     {nome:<45}  {meta['size']/1024:>8.1f} KB")
+        print(f"     {nome:<48}  {meta['size']/1024:>7.1f} KB")
 
 
-def passo4_push():
-    import shutil
-    print("\n[4/4] Fazendo commit e push para o GitHub...")
-    
-    REPO_TMP = Path(os.environ["USERPROFILE"]) / "cofre_release_tmp"
-    
-    # Limpa e clona
-    if REPO_TMP.exists():
-        shutil.rmtree(REPO_TMP, ignore_errors=True)
-    
-    run(["git", "clone", "--branch", "updates", "--single-branch",
-            "https://github.com/pliskin15/Contabilidade.git", str(REPO_TMP)])
-        
-    latest_tmp = REPO_TMP / "updates" / "latest"
-    latest_tmp.mkdir(parents=True, exist_ok=True)
-    
-    # Copia os arquivos de release
-    for f in RELEASE_DIR.rglob("*"):
-        if f.is_file():
-            dst_f = latest_tmp / f.relative_to(RELEASE_DIR)
-            dst_f.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(f, dst_f)
-    
-    # Commit e push
-    os.chdir(REPO_TMP)
-    run(["git", "add", "updates/latest/"])
-    run(["git", "commit", "-m", "chore: release update"])
-    run(["git", "push", "origin", "updates"])
-    os.chdir(REPO_DIR)
-    
-    print("\n✅  Release publicado! O launcher vai detectar na próxima execução.")
+def passo4_push() -> None:
+    """
+    Commit + push dos arquivos em updates/latest/ para a branch 'updates'.
+    Usa o repositório local já clonado — não faz clone extra.
+    Requer que a branch 'updates' já exista no remoto.
+    """
+    print("\n[4/4] Commitando e fazendo push...")
+
+    # Garante que estamos na branch certa ou cria tracking local
+    res = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=REPO_DIR, capture_output=True, text=True,
+    )
+    branch_atual = res.stdout.strip()
+
+    if branch_atual != "updates":
+        # Tenta fazer checkout; se não existir, cria do remoto
+        r = subprocess.run(
+            ["git", "checkout", "updates"],
+            cwd=REPO_DIR, capture_output=True,
+        )
+        if r.returncode != 0:
+            run(["git", "checkout", "-b", "updates",
+                 "--track", "origin/updates"], cwd=REPO_DIR)
+
+    _git("add", "updates/latest/")
+
+    # Verifica se há algo para commitar
+    status = subprocess.run(
+        ["git", "diff", "--cached", "--quiet"],
+        cwd=REPO_DIR,
+    )
+    if status.returncode == 0:
+        print("  ℹ  Nenhuma alteração para commitar — release já está atualizado.")
+        return
+
+    _git("commit", "-m", "chore: release update")
+    _git("push", "origin", "updates")
+    print("\n  ✅  Release publicado! Launcher detectará na próxima execução.")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────── #
 
-if __name__ == "__main__":
-    print("=" * 55)
-    print("  Cofre — Script de Release")
-    print("=" * 55)
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Script de release do Cofre")
+    parser.add_argument("--skip-build", action="store_true",
+                        help="Pula compilação PyInstaller (usa .exe existente em dist/)")
+    parser.add_argument("--skip-push",  action="store_true",
+                        help="Pula commit e push para o GitHub")
+    args = parser.parse_args()
 
-    exe = passo1_compilar()
+    print("=" * 58)
+    print("  Cofre — Script de Release")
+    print("=" * 58)
+    print(f"  Projeto:  {REPO_DIR}")
+    print(f"  Release:  {RELEASE_DIR.relative_to(REPO_DIR)}")
+
+    if args.skip_build:
+        exe = REPO_DIR / "dist" / f"{EXE_NAME}.exe"
+        if not exe.exists():
+            print(f"\n[ERRO] --skip-build informado mas {exe} não existe.")
+            sys.exit(1)
+        print(f"\n[1/4] Build pulado — usando {exe.name} existente.")
+    else:
+        exe = passo1_compilar()
+
     passo2_copiar(exe)
     passo3_manifest()
-    passo4_push()
+
+    if args.skip_push:
+        print("\n[4/4] Push pulado (--skip-push).")
+        print(f"  Arquivos prontos em: {RELEASE_DIR}")
+    else:
+        passo4_push()
+
+
+if __name__ == "__main__":
+    main()

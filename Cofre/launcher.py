@@ -1,551 +1,337 @@
 """
-launcher.py — Cofre Launcher
-============================
-Verifica atualizações no GitHub, baixa os arquivos do projeto
-e gera o executável via PyInstaller, tudo com interface gráfica.
+launcher.py — Cofre
+Compilar: pyinstaller --onefile --noconsole --name launcher launcher.py
 
-CONFIGURAÇÃO (edite apenas estas 3 linhas):
-  GITHUB_USER  = seu usuário GitHub
-  GITHUB_REPO  = nome do repositório
-  GITHUB_BRANCH = branch principal (geralmente "main" ou "master")
+Fluxo:
+  1. Baixa version.json do GitHub (branch updates)
+  2. Compara SHA-256 de cada arquivo local com o manifesto
+  3. Baixa apenas o que mudou, para arquivos .tmp
+  4. Verifica integridade de cada .tmp antes de aplicar
+  5. Aplica atomicamente e abre Cofre.exe
+  6. Sem conexão → abre versão atual sem atualizar
 """
 
-import os
-import sys
+import hashlib
 import json
-import threading
+import os
 import subprocess
-import urllib.request
-import urllib.error
-import tkinter as tk
-from tkinter import ttk, messagebox
+import sys
+import threading
+import time
 from pathlib import Path
-from datetime import datetime
+from urllib.error import URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+import tkinter as tk
+from tkinter import messagebox, ttk
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  ★ CONFIGURE AQUI ★
-# ─────────────────────────────────────────────────────────────────────────────
-GITHUB_USER   = "pliskin15"       # ← troque pelo seu usuário GitHub
-GITHUB_REPO   = "Final"   # ← troque pelo nome do repo
-GITHUB_BRANCH = "main"              # ← "main" ou "master"
-# ─────────────────────────────────────────────────────────────────────────────
+# ── Configurações ─────────────────────────────────────────────────────────── #
 
-RAW_BASE = f"https://raw.githubusercontent.com/{GITHUB_USER}/{GITHUB_REPO}/{GITHUB_BRANCH}"
-VERSION_URL = f"{RAW_BASE}/version.json"
+MANIFEST_URL = (
+    "https://raw.githubusercontent.com/pliskin15/Cofre/updates"
+    "/updates/latest/version.json"
+)
+APP_EXE  = "Cofre.exe"
 
-APP_DIR      = Path(os.path.dirname(os.path.abspath(__file__)))
-LOCAL_VER    = APP_DIR / "version.json"
-DIST_DIR     = APP_DIR / "dist"
-BUILD_DIR    = APP_DIR / "build"
+# Arquivos que o launcher nunca sobrescreve em si mesmo
+EXCLUDE = {"launcher.exe", "updater_config.json"}
 
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  Tema visual (igual ao programa principal)
-# ══════════════════════════════════════════════════════════════════════════════
-
-PRIMARY        = "#0f4571"
-PRIMARY_HOVER  = "#145a8d"
-BG_APP         = "#0b1724"
-CARD_BG        = "#0f1e2d"
-FG_TEXT        = "#e6eef5"
-FG_MUTED       = "#b7c7d8"
-GRID_LINE      = "#16354d"
-ACCENT_GREEN   = "#1ca61c"
-ACCENT_ORANGE  = "#ff8c00"
-ACCENT_RED     = "#ff3b30"
-ACCENT_YELLOW  = "#f0c040"
+# Tempo máximo de espera por resposta do GitHub (segundos)
+TIMEOUT_MANIFEST = 15
+TIMEOUT_DOWNLOAD = 90
 
 
-def _apply_theme(root):
-    root.configure(bg=BG_APP)
-    style = ttk.Style(root)
-    try:
-        style.theme_use("clam")
-    except Exception:
-        pass
+# ── Helpers ───────────────────────────────────────────────────────────────── #
 
-    style.configure(".", background=BG_APP, foreground=FG_TEXT,
-                    fieldbackground=CARD_BG, font=("Segoe UI", 10))
-    style.configure("App.TFrame",  background=BG_APP)
-    style.configure("Card.TFrame", background=CARD_BG)
-    style.configure("TLabel",      background=BG_APP, foreground=FG_TEXT)
-    style.configure("Muted.TLabel",background=BG_APP, foreground=FG_MUTED,
-                    font=("Segoe UI", 9))
-
-    style.configure("TButton", background="#14324a", foreground=FG_TEXT,
-                    borderwidth=0, padding=(12, 8))
-    style.map("TButton", background=[("active", "#1a4061"), ("disabled", "#0c1e2e")])
-
-    style.configure("Primary.TButton", background=PRIMARY, foreground="white",
-                    borderwidth=0, padding=(16, 10), font=("Segoe UI Semibold", 10))
-    style.map("Primary.TButton",
-              background=[("active", PRIMARY_HOVER), ("disabled", "#0c2236")])
-
-    style.configure("Vertical.TScrollbar",
-                    background="#0c2236", troughcolor="#0c2236",
-                    bordercolor=GRID_LINE, arrowcolor=FG_TEXT)
-
-    style.configure("TProgressbar",
-                    troughcolor=CARD_BG,
-                    background=PRIMARY,
-                    borderwidth=0,
-                    thickness=6)
+def app_dir() -> Path:
+    """Retorna o diretório onde o executável (ou script) está."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).parent
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  Helpers de versão e download
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _fetch_json(url: str) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "CofreLauncher/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode())
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def _download_file(url: str, dest: Path, on_progress=None) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "CofreLauncher/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        total = int(resp.getheader("Content-Length", 0))
-        downloaded = 0
-        chunk = 8192
-        with open(dest, "wb") as f:
-            while True:
-                buf = resp.read(chunk)
-                if not buf:
-                    break
-                f.write(buf)
-                downloaded += len(buf)
-                if on_progress and total:
-                    on_progress(downloaded / total)
+def atomic_replace(src: Path, dst: Path) -> None:
+    """Move src → dst criando subpastas se necessário."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src, dst)
 
 
-def _versao_local() -> str | None:
-    if LOCAL_VER.exists():
-        try:
-            return json.loads(LOCAL_VER.read_text(encoding="utf-8")).get("version")
-        except Exception:
-            pass
-    return None
+def build_url(base: str, rel_path: str) -> str:
+    """Monta URL preservando separadores de subpastas."""
+    # Normaliza separadores Windows → / e codifica caracteres especiais,
+    # mas preserva as barras que separam pastas.
+    parts = rel_path.replace("\\", "/").split("/")
+    return base.rstrip("/") + "/" + "/".join(quote(p) for p in parts)
 
 
-def _versao_remota() -> tuple[str, dict]:
-    info = _fetch_json(VERSION_URL)
-    return info.get("version", "0.0.0"), info
+def local_version(root: Path) -> str:
+    """Lê o arquivo version.txt local (gerado pelo launcher após update)."""
+    vf = root / "version.txt"
+    if vf.exists():
+        return vf.read_text(encoding="utf-8").strip()
+    return "desconhecida"
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  Janela principal
-# ══════════════════════════════════════════════════════════════════════════════
+# ── Interface ─────────────────────────────────────────────────────────────── #
 
 class Launcher(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("Cofre — Launcher")
-        self.geometry("640x520")
-        self.minsize(560, 460)
-        self.resizable(True, True)
-        _apply_theme(self)
+        self.title("Cofre — Atualizador")
+        self.geometry("480x220")
+        self.resizable(False, False)
+        self.configure(bg="#0d1b2a")
+        self._center()
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
 
-        self._remote_info: dict = {}
-        self._running = False
+    def _center(self) -> None:
+        self.update_idletasks()
+        x = (self.winfo_screenwidth()  - 480) // 2
+        y = (self.winfo_screenheight() - 220) // 2
+        self.geometry(f"480x220+{x}+{y}")
 
-        self._build()
-        self.after(200, self._verificar_versao)
-
-    # ──────────────────────────────────────────────────────────────────── #
-    #  Layout                                                               #
-    # ──────────────────────────────────────────────────────────────────── #
-
-    def _build(self):
-        # Header
-        header = tk.Frame(self, bg=PRIMARY)
-        header.pack(fill="x")
+    def _build_ui(self) -> None:
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure(
+            "TProgressbar",
+            troughcolor="#1e2e3e",
+            background="#1a8cff",
+            thickness=10,
+        )
 
         tk.Label(
-            header,
-            text="🔒  Cofre — Launcher & Atualizador",
-            bg=PRIMARY, fg="white",
-            font=("Segoe UI Semibold", 13),
-            pady=14, padx=16, anchor="w",
-        ).pack(fill="x")
+            self,
+            text="Cofre — Verificando atualizações",
+            bg="#0d1b2a", fg="#ffffff",
+            font=("Segoe UI Semibold", 11),
+        ).pack(anchor="w", padx=16, pady=(14, 2))
 
-        # Card de versão
-        card = tk.Frame(self, bg=CARD_BG, pady=14, padx=16)
-        card.pack(fill="x", padx=12, pady=(12, 0))
-
-        row1 = tk.Frame(card, bg=CARD_BG)
-        row1.pack(fill="x")
-
-        self._lbl_local = tk.Label(
-            row1, text="Versão local:  verificando…",
-            bg=CARD_BG, fg=FG_MUTED, font=("Segoe UI", 10),
+        # Versão local
+        self._lbl_ver = tk.Label(
+            self,
+            text=f"Versão local: {local_version(app_dir())}",
+            bg="#0d1b2a", fg="#4a6a8a",
+            font=("Segoe UI", 8),
         )
-        self._lbl_local.pack(side="left")
+        self._lbl_ver.pack(anchor="w", padx=16)
 
-        self._lbl_remota = tk.Label(
-            row1, text="",
-            bg=CARD_BG, fg=FG_MUTED, font=("Segoe UI", 10),
-        )
-        self._lbl_remota.pack(side="right")
+        ttk.Separator(self).pack(fill="x", padx=16, pady=(6, 0))
 
         self._lbl_status = tk.Label(
-            card, text="",
-            bg=CARD_BG, fg=ACCENT_YELLOW,
-            font=("Segoe UI Semibold", 10),
+            self,
+            text="Conectando...",
+            bg="#0d1b2a", fg="#a0b8d0",
+            font=("Segoe UI", 9), anchor="w",
         )
-        self._lbl_status.pack(fill="x", pady=(6, 0))
+        self._lbl_status.pack(fill="x", padx=16, pady=(10, 2))
 
-        # Barra de progresso
-        self._progress = ttk.Progressbar(self, style="TProgressbar", mode="determinate")
-        self._progress.pack(fill="x", padx=12, pady=(8, 0))
-
-        # Botões
-        btn_frame = tk.Frame(self, bg=BG_APP)
-        btn_frame.pack(fill="x", padx=12, pady=10)
-
-        self._btn_atualizar = ttk.Button(
-            btn_frame, text="⬇  Baixar e Atualizar",
-            style="Primary.TButton",
-            command=self._iniciar_atualizacao,
-            state="disabled",
+        # Barra total
+        self._pb_total = ttk.Progressbar(
+            self, orient="horizontal", mode="determinate", length=448,
         )
-        self._btn_atualizar.pack(side="left", padx=(0, 8))
-
-        self._btn_build = ttk.Button(
-            btn_frame, text="🔨  Gerar .exe (PyInstaller)",
-            style="TButton",
-            command=self._iniciar_build,
-            state="disabled",
+        self._pb_total.pack(padx=16, pady=(0, 2))
+        self._lbl_total = tk.Label(
+            self, text="", bg="#0d1b2a", fg="#708090",
+            font=("Segoe UI", 8), anchor="e",
         )
-        self._btn_build.pack(side="left", padx=(0, 8))
+        self._lbl_total.pack(fill="x", padx=16)
 
-        self._btn_abrir = ttk.Button(
-            btn_frame, text="▶  Abrir pasta dist/",
-            style="TButton",
-            command=self._abrir_dist,
-            state="disabled",
+        # Barra por arquivo
+        self._pb_file = ttk.Progressbar(
+            self, orient="horizontal", mode="determinate", length=448,
         )
-        self._btn_abrir.pack(side="left")
-
-        tk.Frame(self, bg=GRID_LINE, height=1).pack(fill="x", padx=12)
-
-        # Log
-        log_label = tk.Frame(self, bg=BG_APP)
-        log_label.pack(fill="x", padx=12, pady=(8, 2))
-        tk.Label(log_label, text="Log", bg=BG_APP, fg=FG_MUTED,
-                 font=("Segoe UI Semibold", 9)).pack(side="left")
-
-        self._btn_limpar = tk.Button(
-            log_label, text="limpar",
-            bg=BG_APP, fg=FG_MUTED,
-            relief="flat", bd=0, cursor="hand2",
-            font=("Segoe UI", 8),
-            command=self._limpar_log,
+        self._pb_file.pack(padx=16, pady=(2, 0))
+        self._lbl_file = tk.Label(
+            self, text="", bg="#0d1b2a", fg="#708090",
+            font=("Segoe UI", 8), anchor="w",
         )
-        self._btn_limpar.pack(side="right")
+        self._lbl_file.pack(fill="x", padx=16)
 
-        log_frame = ttk.Frame(self, style="App.TFrame")
-        log_frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-
-        self._log = tk.Text(
-            log_frame,
-            bg="#060f18", fg=FG_TEXT,
-            font=("Consolas", 9),
-            relief="flat", bd=0,
-            wrap="word",
-            state="disabled",
-        )
-        sb = ttk.Scrollbar(log_frame, orient="vertical",
-                           command=self._log.yview,
-                           style="Vertical.TScrollbar")
-        self._log.configure(yscrollcommand=sb.set)
-        self._log.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-
-        # Tags de cor no log
-        self._log.tag_configure("ok",   foreground=ACCENT_GREEN)
-        self._log.tag_configure("erro", foreground=ACCENT_RED)
-        self._log.tag_configure("info", foreground=FG_MUTED)
-        self._log.tag_configure("warn", foreground=ACCENT_ORANGE)
-        self._log.tag_configure("head", foreground=ACCENT_YELLOW,
-                                font=("Consolas", 9, "bold"))
-
-    # ──────────────────────────────────────────────────────────────────── #
-    #  Log helpers                                                          #
-    # ──────────────────────────────────────────────────────────────────── #
-
-    def _log_write(self, msg: str, tag: str = "info"):
-        ts = datetime.now().strftime("%H:%M:%S")
-        self._log.configure(state="normal")
-        self._log.insert("end", f"[{ts}]  {msg}\n", tag)
-        self._log.see("end")
-        self._log.configure(state="disabled")
-
-    def _limpar_log(self):
-        self._log.configure(state="normal")
-        self._log.delete("1.0", "end")
-        self._log.configure(state="disabled")
-
-    # ──────────────────────────────────────────────────────────────────── #
-    #  Verificação de versão                                                #
-    # ──────────────────────────────────────────────────────────────────── #
-
-    def _verificar_versao(self):
-        local = _versao_local() or "não instalada"
-        self._lbl_local.configure(text=f"Versão local:  {local}")
-        self._log_write(f"Versão local: {local}", "info")
-        self._log_write(f"Verificando versão remota em GitHub…", "info")
-
-        def _tarefa():
-            try:
-                remota, info = _versao_remota()
-                self._remote_info = info
-                self.after(0, self._on_versao_obtida, local, remota, info)
-            except Exception as exc:
-                self.after(0, self._on_versao_erro, str(exc))
-
-        threading.Thread(target=_tarefa, daemon=True).start()
-
-    def _on_versao_obtida(self, local: str, remota: str, info: dict):
-        self._lbl_remota.configure(text=f"Versão remota:  {remota}", fg=FG_TEXT)
-        self._log_write(f"Versão remota: {remota}", "ok")
-
-        notas = info.get("notas", "")
-        if notas:
-            self._log_write(f"Notas: {notas}", "info")
-
-        precisa_atualizar = local != remota
-        if precisa_atualizar:
-            self._lbl_status.configure(
-                text=f"⬇  Nova versão disponível: {remota}  (local: {local})",
-                fg=ACCENT_YELLOW,
-            )
-            self._log_write("Atualização disponível!", "warn")
+    def _on_close(self) -> None:
+        if self._thread.is_alive():
+            messagebox.showinfo("Aguarde", "Atualização em andamento.")
         else:
-            self._lbl_status.configure(
-                text="✔  Você já está na versão mais recente.",
-                fg=ACCENT_GREEN,
-            )
-            self._log_write("Programa já está na versão mais recente.", "ok")
+            self.destroy()
 
-        self._btn_atualizar.configure(state="normal")
-        self._btn_build.configure(state="normal")
+    # ── Helpers de UI (thread-safe via after) ── #
 
-        exe_path = DIST_DIR / info.get("exe_name", "Cofre") / (info.get("exe_name", "Cofre") + ".exe")
-        if exe_path.exists():
-            self._btn_abrir.configure(state="normal")
+    def _ui(self, fn, *a, **kw) -> None:
+        self.after(0, lambda: fn(*a, **kw))
 
-    def _on_versao_erro(self, msg: str):
-        self._lbl_status.configure(text="⚠  Sem conexão com GitHub.", fg=ACCENT_ORANGE)
-        self._lbl_remota.configure(text="Versão remota:  indisponível", fg=ACCENT_ORANGE)
-        self._log_write(f"Erro ao verificar versão: {msg}", "erro")
-        # Permite build offline se já tiver arquivos locais
-        self._btn_build.configure(state="normal")
+    def _status(self, txt: str) -> None:
+        self._ui(self._lbl_status.config, text=txt)
 
-    # ──────────────────────────────────────────────────────────────────── #
-    #  Atualização (download dos arquivos)                                  #
-    # ──────────────────────────────────────────────────────────────────── #
+    def _set_total(self, cur: int, total: int) -> None:
+        pct = 0 if total == 0 else int(cur / total * 100)
+        self._ui(self._pb_total.config,  maximum=max(total, 1), value=cur)
+        self._ui(self._lbl_total.config, text=f"{pct}%")
 
-    def _iniciar_atualizacao(self):
-        if self._running:
-            return
-        self._running = True
-        self._btn_atualizar.configure(state="disabled")
-        self._btn_build.configure(state="disabled")
-        threading.Thread(target=self._tarefa_atualizacao, daemon=True).start()
+    def _set_file(self, cur: int, total: int, name: str = "") -> None:
+        pct = 0 if total == 0 else int(cur / total * 100)
+        self._ui(self._pb_file.config,  maximum=max(total, 1), value=cur)
+        label = f"{Path(name).name}  ({pct}%)" if name else ""
+        self._ui(self._lbl_file.config, text=label)
 
-    def _tarefa_atualizacao(self):
-        self.after(0, self._log_write, "═" * 50, "head")
-        self.after(0, self._log_write, "INICIANDO DOWNLOAD DOS ARQUIVOS", "head")
+    def _error(self, msg: str) -> None:
+        self._ui(messagebox.showerror, "Erro", msg)
+        self._ui(self.destroy)
 
-        info = self._remote_info
-        arquivos = info.get("arquivos", [])
-        total = len(arquivos)
-        erros = 0
+    # ── HTTP ── #
 
-        for i, nome in enumerate(arquivos, 1):
-            url  = f"{RAW_BASE}/{nome}"
-            dest = APP_DIR / nome
+    def _request(self, url: str) -> Request:
+        return Request(url, headers={"User-Agent": "cofre-launcher/2.0"})
 
-            dest.parent.mkdir(parents=True, exist_ok=True)
+    def _get_json(self, url: str) -> dict:
+        with urlopen(self._request(url), timeout=TIMEOUT_MANIFEST) as r:
+            return json.loads(r.read().decode())
 
-            self.after(0, self._log_write, f"[{i}/{total}] Baixando: {nome}…", "info")
-            self.after(0, self._set_progress, (i - 1) / total * 100)
+    def _download(self, url: str, dst: Path, size: int) -> Path:
+        """Baixa url para um arquivo .tmp ao lado de dst e retorna o .tmp."""
+        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with urlopen(self._request(url), timeout=TIMEOUT_DOWNLOAD) as resp:
+            with tmp.open("wb") as fh:
+                downloaded = 0
+                while chunk := resp.read(256 * 1024):
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    self._set_file(downloaded, size, dst.name)
+        return tmp
 
-            try:
-                _download_file(url, dest)
-                self.after(0, self._log_write, f"  ✔ {nome}", "ok")
-            except Exception as exc:
-                self.after(0, self._log_write, f"  ✘ {nome}: {exc}", "erro")
-                erros += 1
+    # ── Lógica principal ── #
 
-        # Salva version.json local
+    def _run(self) -> None:
+        root = app_dir()
+
+        # 1. Manifesto
+        self._status("Verificando atualizações...")
         try:
-            LOCAL_VER.write_text(
-                json.dumps(info, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            self.after(0, self._log_write, "✔ version.json atualizado.", "ok")
-        except Exception as exc:
-            self.after(0, self._log_write, f"⚠ Não salvou version.json: {exc}", "warn")
-
-        self.after(0, self._set_progress, 100)
-
-        if erros == 0:
-            self.after(0, self._log_write, f"Download concluído! {total} arquivo(s) atualizados.", "ok")
-            self.after(0, self._lbl_status.configure,
-                       {"text": "✔  Download concluído! Pronto para gerar o .exe.", "fg": ACCENT_GREEN})
-        else:
-            self.after(0, self._log_write,
-                       f"Download concluído com {erros} erro(s). Verifique o log.", "warn")
-
-        self.after(0, self._btn_atualizar.configure, {"state": "normal"})
-        self.after(0, self._btn_build.configure, {"state": "normal"})
-        self._running = False
-
-    # ──────────────────────────────────────────────────────────────────── #
-    #  Build PyInstaller                                                    #
-    # ──────────────────────────────────────────────────────────────────── #
-
-    def _iniciar_build(self):
-        if self._running:
-            return
-
-        info = self._remote_info or {}
-        entrypoint = APP_DIR / info.get("entrypoint", "menu_principal.py")
-        if not entrypoint.exists():
-            messagebox.showerror(
-                "Arquivo não encontrado",
-                f"O arquivo principal não foi encontrado:\n{entrypoint}\n\n"
-                "Faça o download antes de gerar o .exe.",
-            )
-            return
-
-        self._running = True
-        self._btn_atualizar.configure(state="disabled")
-        self._btn_build.configure(state="disabled")
-        threading.Thread(target=self._tarefa_build, daemon=True).start()
-
-    def _tarefa_build(self):
-        info      = self._remote_info or {}
-        exe_name  = info.get("exe_name", "Cofre")
-        entry     = str(APP_DIR / info.get("entrypoint", "menu_principal.py"))
-        icone     = APP_DIR / info.get("icone", "cofre.ico")
-        dados     = APP_DIR / "codigos_cofres.json"
-
-        self.after(0, self._log_write, "═" * 50, "head")
-        self.after(0, self._log_write, "INICIANDO BUILD PYINSTALLER", "head")
-        self.after(0, self._set_progress, 0)
-
-        cmd = [
-            sys.executable, "-m", "PyInstaller",
-            "--noconfirm",
-            "--onedir",
-            "--windowed",
-            f"--name={exe_name}",
-            f"--distpath={DIST_DIR}",
-            f"--workpath={BUILD_DIR}",
-            f"--specpath={APP_DIR}",
-        ]
-
-        if icone.exists():
-            cmd += [f"--icon={icone}"]
-            self.after(0, self._log_write, f"Ícone: {icone.name}", "info")
-        else:
-            self.after(0, self._log_write, f"⚠ Ícone {icone.name} não encontrado, build sem ícone.", "warn")
-
-        if dados.exists():
-            cmd += [f"--add-data={dados};."]
-            self.after(0, self._log_write, "Incluindo codigos_cofres.json no bundle.", "info")
-
-        # Hidden imports comuns do projeto
-        hidden = [
-            "supabase", "dotenv", "pandas", "openpyxl",
-            "PIL", "tkinter", "json", "re",
-        ]
-        for h in hidden:
-            cmd.append(f"--hidden-import={h}")
-
-        cmd.append(entry)
-
-        self.after(0, self._log_write,
-                   f"Comando: {' '.join(cmd[-6:]) + ' …'}", "info")
-        self.after(0, self._set_progress, 10)
-
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                cwd=str(APP_DIR),
-            )
-
-            # Transmite output linha a linha
-            for line in proc.stdout:
-                line = line.rstrip()
-                if not line:
-                    continue
-                tag = "erro" if "ERROR" in line.upper() else \
-                      "warn" if "WARNING" in line.upper() else "info"
-                self.after(0, self._log_write, line, tag)
-
-            proc.wait()
-            self.after(0, self._set_progress, 100)
-
-            if proc.returncode == 0:
-                exe_path = DIST_DIR / exe_name / f"{exe_name}.exe"
-                self.after(0, self._log_write,
-                           f"✔ Build concluído com sucesso!", "ok")
-                self.after(0, self._log_write,
-                           f"  → {exe_path}", "ok")
-                self.after(0, self._btn_abrir.configure, {"state": "normal"})
-                self.after(0, self._lbl_status.configure,
-                           {"text": f"✔  {exe_name}.exe gerado em dist/", "fg": ACCENT_GREEN})
-            else:
-                self.after(0, self._log_write,
-                           f"✘ Build falhou (código {proc.returncode}). Veja o log acima.", "erro")
-                self.after(0, self._lbl_status.configure,
-                           {"text": "✘  Build falhou. Veja o log.", "fg": ACCENT_RED})
-
-        except FileNotFoundError:
-            self.after(0, self._log_write,
-                       "✘ PyInstaller não encontrado. Instale com:  pip install pyinstaller", "erro")
-        except Exception as exc:
-            self.after(0, self._log_write, f"✘ Erro inesperado: {exc}", "erro")
-
-        self.after(0, self._btn_atualizar.configure, {"state": "normal"})
-        self.after(0, self._btn_build.configure, {"state": "normal"})
-        self._running = False
-
-    # ──────────────────────────────────────────────────────────────────── #
-    #  Abrir pasta dist/                                                    #
-    # ──────────────────────────────────────────────────────────────────── #
-
-    def _abrir_dist(self):
-        pasta = DIST_DIR
-        if not pasta.exists():
-            pasta = APP_DIR
-        try:
-            os.startfile(str(pasta))
+            manifest = self._get_json(MANIFEST_URL)
         except Exception:
-            subprocess.Popen(["explorer", str(pasta)])
+            self._status("Sem conexão — abrindo versão atual.")
+            time.sleep(1)
+            self._launch()
+            return
 
-    # ──────────────────────────────────────────────────────────────────── #
-    #  Utilitários                                                          #
-    # ──────────────────────────────────────────────────────────────────── #
+        base_url: str = manifest.get("base_url", "")
+        files: dict   = manifest.get("files", {})
 
-    def _set_progress(self, value: float):
-        self._progress["value"] = value
+        # 2. Quais arquivos precisam ser atualizados?
+        to_update: list[tuple[str, dict]] = []
+        total_bytes = 0
+
+        for rel, meta in files.items():
+            if Path(rel).name in EXCLUDE:
+                continue
+            target = root / rel
+            need = True
+            if target.exists():
+                try:
+                    need = sha256_file(target) != meta["sha256"]
+                except Exception:
+                    need = True
+            if need:
+                to_update.append((rel, meta))
+                total_bytes += int(meta.get("size", 0))
+
+        if not to_update:
+            self._status("Tudo atualizado!")
+            time.sleep(0.4)
+            self._launch()
+            return
+
+        # 3. Baixa todos os arquivos para .tmp (ainda não aplica)
+        self._status(f"Baixando {len(to_update)} arquivo(s)...")
+        self._set_total(0, total_bytes)
+        downloaded_total = 0
+        tmps: list[tuple[Path, Path]] = []   # (tmp, dst)
+
+        for rel, meta in to_update:
+            url  = build_url(base_url, rel)
+            dst  = root / rel
+            size = int(meta.get("size", 0))
+            self._status(f"Baixando: {Path(rel).name}")
+
+            try:
+                tmp = self._download(url, dst, size)
+            except Exception as exc:
+                for t, _ in tmps:
+                    t.unlink(missing_ok=True)
+                self._error(f"Falha ao baixar {Path(rel).name}:\n{exc}")
+                return
+
+            # Verifica integridade antes de prosseguir
+            if sha256_file(tmp) != meta["sha256"]:
+                tmp.unlink(missing_ok=True)
+                for t, _ in tmps:
+                    t.unlink(missing_ok=True)
+                self._error(
+                    f"Falha de integridade em {Path(rel).name}.\n"
+                    "Tente novamente."
+                )
+                return
+
+            tmps.append((tmp, dst))
+            downloaded_total += size
+            self._set_total(downloaded_total, total_bytes)
+            self._set_file(0, 1)
+
+        # 4. Aplica atomicamente — só após todos os downloads validados
+        self._status("Aplicando atualização...")
+        for tmp, dst in tmps:
+            try:
+                atomic_replace(tmp, dst)
+            except Exception as exc:
+                self._error(f"Falha ao aplicar atualização:\n{exc}")
+                return
+
+        # 5. Grava version.txt com o SHA do manifesto para exibição no app
+        try:
+            ver_hash = sha256_file(root / "version.json")[:8] if (root / "version.json").exists() else "?"
+            (root / "version.txt").write_text(ver_hash, encoding="utf-8")
+        except Exception:
+            pass
+
+        self._status("Atualizado! Abrindo o Cofre...")
+        time.sleep(0.5)
+        self._launch()
+
+    def _launch(self) -> None:
+        try:
+            exe = app_dir() / APP_EXE
+            if not exe.exists():
+                messagebox.showerror(
+                    "Erro",
+                    f"{APP_EXE} não encontrado em:\n{app_dir()}\n\n"
+                    "Aguarde o download completo na primeira execução.",
+                )
+                return
+            subprocess.Popen([str(exe)], cwd=str(app_dir()))
+        except Exception as exc:
+            messagebox.showerror("Erro", f"Não foi possível abrir o programa:\n{exc}")
+        finally:
+            self.after(0, self.destroy)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  Entry point
-# ══════════════════════════════════════════════════════════════════════════════
+# ── Entry point ───────────────────────────────────────────────────────────── #
 
 if __name__ == "__main__":
-    app = Launcher()
-    app.mainloop()
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    Launcher().mainloop()

@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Ambiente virtual
+.env
+.venv
+venv/
+env/
+
+# Banco local
+*.db
+*.sqlite3
+
+# Release (gerado automaticamente pelo release.py)
+updates/latest/
+
+# Editor
+.vscode/
+.idea/
+*.swp

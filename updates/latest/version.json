@@ -1,9 +1,93 @@
 {
   "base_url": "https://raw.githubusercontent.com/pliskin15/Cofre/updates/updates/latest",
   "files": {
+    "brinks/__init__.py": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    "brinks/creditos.py": {
+      "sha256": "6fe4b5680da0f36b3f4acd3bfb03abffbeacab3b8dfb4e732cf10b113639096e",
+      "size": 9670
+    },
+    "brinks/depositos.py": {
+      "sha256": "f58ba8756296a85638b8fb5f265b9077a20d12087914c9e26f96a93dc975ac5b",
+      "size": 13709
+    },
+    "brinks/painel.py": {
+      "sha256": "ca051dbc06db8f58e0e254340678b9001e5787defa96aadd2b9176b9d6930c0c",
+      "size": 39791
+    },
+    "codigos_cofres.json": {
+      "sha256": "bc11ecc6c4553ad2edfc2dd0664ac70426caf4a1707f4a694969077be546b91f",
+      "size": 10993
+    },
     "Cofre.exe": {
-      "sha256": "74e91227b6db69cc563ce2da911ac88b9c557c1562861935fd055d478d213e59",
-      "size": 66706267
+      "sha256": "b151237f55d073fe874e413693d100e868e02cd99385652c7f5e1896d7c66c64",
+      "size": 66707384
+    },
+    "conciliacao/__init__.py": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    "conciliacao/cartao.py": {
+      "sha256": "4cb9431c4a7d54ffda8338be7e971d497617c6fdb4df9eff1b43a7542f5bd006",
+      "size": 40167
+    },
+    "conciliacao/pix_maquineta.py": {
+      "sha256": "33b821d4d389eada7cb854d7e07dd3c8be95dc820b580124ea4ff971992cc4b7",
+      "size": 63726
+    },
+    "conciliacao/pix_qrcode.py": {
+      "sha256": "8a316b16b3f08fece7733818e8033ff52311aed542192ca1b686b3b1648e0918",
+      "size": 40585
+    },
+    "core/__init__.py": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    "core/database.py": {
+      "sha256": "d62ddcfff60b84571412a65e714744b08db6814b81618f457d3df61682cb984b",
+      "size": 23606
+    },
+    "core/lojas.py": {
+      "sha256": "c3232ace921243efe5f7ba6c3eeb6b425dcbb2309ecb73466a55a2e6d30fb601",
+      "size": 32588
+    },
+    "core/memorando_service.py": {
+      "sha256": "8efba526a37ea9625836882f8a5fc9da57cdf72af256f525bd75c20d88fa3157",
+      "size": 2135
+    },
+    "core/supabase_config.py": {
+      "sha256": "f5610f115d9819a5844e3607f700200aa995a7341f5e06067ed29d1df5215aa2",
+      "size": 1452
+    },
+    "core/theme.py": {
+      "sha256": "e4bb2f2195be064880f854c95b75d56cd9ad2c4f87cacddb1e8806fb0d67fd9b",
+      "size": 12973
+    },
+    "core/ui_theme.py": {
+      "sha256": "65c202ea4157161fb2e8d1aeee94066944fcb85c6970beda16e8750ea4ee638a",
+      "size": 1051
+    },
+    "menu_principal.py": {
+      "sha256": "c1d5c5582be6e1647263e9e6260cc64879b0b62e3df674a14f5d0fdee8d34432",
+      "size": 26748
+    },
+    "prossegur/__init__.py": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    "prossegur/creditos.py": {
+      "sha256": "4fb488534fee84a20a6b573c79b575322e27a16d5471a6ba01f729bb6b267c47",
+      "size": 9798
+    },
+    "prossegur/depositos.py": {
+      "sha256": "a10770ffeca1657f70919f3baaccb7b75b685053925519bce618aa935ffbd781",
+      "size": 17140
+    },
+    "prossegur/painel.py": {
+      "sha256": "ad4d2d3d19870ce2cf5595d040a32e445c78c843e1322b0ef3ac7dd1943a1a9a",
+      "size": 58936
     }
   }
 }
